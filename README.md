@@ -24,6 +24,11 @@ runs one platform-specific inhibitor while any entry remains. Session and shell
 entries share this directory; shell entries use the `shell-` prefix. The
 inhibitor stops only when no session or shell entries remain.
 
+Entries stay for 60 seconds after their session or shell finishes. A finished
+subagent or background shell wakes its parent session shortly afterwards, and
+without this grace period the system could start sleeping in between. Waiting for
+user input, unloading the plugin, and server exits skip the grace period.
+
 ### OpenCode v1
 
 - A busy `session.status` acquires a lock for that session.

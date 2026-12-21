@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -100,6 +100,7 @@ const cleanups: (() => Promise<void> | void)[] = [];
 let kill: ReturnType<typeof mock>;
 
 beforeEach(() => {
+  jest.useFakeTimers();
   files.clear();
   directories.clear();
   processes.clear();
@@ -117,6 +118,7 @@ beforeEach(() => {
 const originalKill = process.kill;
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  jest.useRealTimers();
   process.kill = originalKill;
   Object.defineProperty(process, "platform", originalPlatform);
 });
@@ -169,18 +171,49 @@ async function flushWaits() {
   for (let i = 0; i < 5; i++) await Promise.resolve();
 }
 
+async function settle() {
+  await flushWaits();
+  jest.advanceTimersByTime(60_000);
+}
+
 for (const platform of ["darwin", "linux"] as const) {
   describe(`V2 on ${platform}`, () => {
     beforeEach(() => {
       Object.defineProperty(process, "platform", { value: platform });
     });
 
+    for (const finished of ["subagent", "background shell"] as const) {
+      test(`keeps one inhibitor alive while a finished ${finished} hands off to its parent`, async () => {
+        const runtime = await setupV2();
+        if (finished === "subagent") {
+          runtime.dispatch("ses_child");
+          runtime.waits[0].deferred.resolve();
+        } else {
+          await runtime.emit("shell.created", { info: { id: "sh_child" } });
+          await runtime.emit("shell.exited", { id: "sh_child", status: "exited", exit: 0 });
+        }
+        await flushWaits();
+        const [pid] = inhibitorPids();
+        expect(pid).toBeDefined();
+        jest.advanceTimersByTime(59_999);
+        runtime.dispatch("ses_parent");
+        await settle();
+        expect(entries()).toEqual(["ses_parent"]);
+        expect(inhibitorPids()).toEqual([pid]);
+
+        runtime.waits.at(-1)!.deferred.resolve();
+        await settle();
+        expect(entries()).toEqual([]);
+        expect(inhibitorPids()).toEqual([]);
+      });
+    }
+
     test("keeps a background shell protected after its session goes idle", async () => {
       const runtime = await setupV2();
       runtime.dispatch("ses_parent");
       await runtime.emit("shell.created", { info: { id: "sh_build", metadata: { sessionID: "ses_parent" } } });
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
 
       expect(entries()).toEqual(["shell-sh_build"]);
       expect(inhibitorPids()).toHaveLength(1);
@@ -188,6 +221,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(spawn.mock.calls[0][0]).toBe(platform === "darwin" ? "caffeinate" : "systemd-inhibit");
 
       await runtime.emit("shell.exited", { id: "sh_build", status: "exited", exit: 0 });
+      await settle();
       expect(entries()).toEqual([]);
       expect(inhibitorPids()).toEqual([]);
     });
@@ -200,11 +234,13 @@ for (const platform of ["darwin", "linux"] as const) {
       }
       for (const id of ["sh_second", "sh_first"]) {
         await runtime.emit("shell.exited", { id, status: "exited", exit: 0 });
+        await settle();
         expect(inhibitorPids()).toHaveLength(1);
       }
       expect(entries()).toEqual(["shell-sh_third"]);
       expect(spawn).toHaveBeenCalledTimes(1);
       await runtime.emit("shell.exited", { id: "sh_third", status: "exited", exit: 0 });
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -213,6 +249,7 @@ for (const platform of ["darwin", "linux"] as const) {
         const runtime = await setupV2();
         await runtime.emit("shell.created", { info: { id: "sh_failed" } });
         await runtime.emit("shell.exited", { id: "sh_failed", status, exit });
+        await settle();
         expect(entries()).toEqual([]);
         expect(inhibitorPids()).toEqual([]);
       });
@@ -223,10 +260,11 @@ for (const platform of ["darwin", "linux"] as const) {
       runtime.dispatch("ses_active");
       await runtime.emit("shell.created", { info: { id: "sh_removed" } });
       await runtime.emit("shell.deleted", { id: "sh_removed" });
+      await settle();
       expect(entries()).toEqual(["ses_active"]);
       expect(inhibitorPids()).toHaveLength(1);
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -236,12 +274,14 @@ for (const platform of ["darwin", "linux"] as const) {
         runtime.dispatch("ses_parent");
         await runtime.emit("shell.created", { info: { id: "sh_background" } });
         await runtime.emit(terminal, { sessionID: "ses_parent" });
+        await settle();
         expect(entries()).toEqual(["shell-sh_background"]);
         expect(inhibitorPids()).toHaveLength(1);
         runtime.waits[0].deferred.resolve();
-        await flushWaits();
+        await settle();
         expect(entries()).toEqual(["shell-sh_background"]);
         await runtime.emit("shell.exited", { id: "sh_background", status: "exited" });
+        await settle();
         expect(inhibitorPids()).toEqual([]);
       });
     }
@@ -258,10 +298,11 @@ for (const platform of ["darwin", "linux"] as const) {
       await runtime.emit("shell.exited", { id: "sh_same", status: "exited" });
       await runtime.emit("shell.deleted", { id: "sh_same" });
       await runtime.emit("shell.exited", { id: "sh_unknown", status: "exited" });
+      await settle();
       expect(entries()).toEqual(["ses_busy"]);
       expect(inhibitorPids()).toHaveLength(1);
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -271,11 +312,11 @@ for (const platform of ["darwin", "linux"] as const) {
       await runtime.emit("session.execution.interrupted", { sessionID: "ses_repeat" });
       runtime.dispatch("ses_repeat");
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(entries()).toEqual(["ses_repeat"]);
       expect(inhibitorPids()).toHaveLength(1);
       runtime.waits[1].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -284,7 +325,7 @@ for (const platform of ["darwin", "linux"] as const) {
       runtime.dispatch("ses_missing");
       await runtime.emit("shell.created", { info: { id: "sh_remaining" } });
       runtime.waits[0].deferred.reject(new Error("Session removed"));
-      await flushWaits();
+      await settle();
       expect(entries()).toEqual(["shell-sh_remaining"]);
       expect(inhibitorPids()).toHaveLength(1);
     });
@@ -304,13 +345,13 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(first.dispose).toHaveBeenCalledTimes(1);
       first.waits[0].deferred.resolve();
       first.dispatch("ses_after_unload");
-      await flushWaits();
+      await settle();
       expect(entries()).not.toContain("ses_after_unload");
       expect(entries()).toContain("ses_shared");
       await second.emit("shell.exited", { id: "sh_shared", status: "exited" });
       await second.emit("shell.deleted", { id: "sh_second" });
       for (const pending of second.waits) pending.deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(entries()).toEqual([]);
       expect(inhibitorPids()).toEqual([]);
     });
@@ -326,7 +367,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(entries()).toEqual(["ses_other_process"]);
       expect(inhibitorPids()).toHaveLength(1);
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(entries()).toEqual(["ses_other_process"]);
     });
 
@@ -343,6 +384,7 @@ for (const platform of ["darwin", "linux"] as const) {
         await runtime.emit("shell.created", { info: { id } });
         expect(inhibitorPids()).toHaveLength(1);
         await runtime.emit("shell.exited", { id, status: "exited" });
+        await settle();
         expect(inhibitorPids()).toEqual([]);
       }
       expect(spawn).toHaveBeenCalledTimes(2);
@@ -363,7 +405,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(inhibitorPids()).toHaveLength(1);
 
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -383,7 +425,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(inhibitorPids()).toHaveLength(1);
 
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -400,7 +442,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(inhibitorPids()).toHaveLength(1);
 
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -419,7 +461,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(inhibitorPids()).toHaveLength(1);
 
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -437,7 +479,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(inhibitorPids()).toHaveLength(1);
 
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -456,7 +498,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(inhibitorPids()).toHaveLength(1);
 
       for (const pending of runtime.waits) pending.deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -475,7 +517,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(entries()).toEqual(["ses_a", "ses_b"]);
 
       for (const pending of runtime.waits) pending.deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
 
@@ -487,7 +529,7 @@ for (const platform of ["darwin", "linux"] as const) {
 
       await runtime.emit("session.idle", { sessionID: "ses_idle" });
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
 
       await runtime.emit("permission.replied", { sessionID: "ses_idle", reply: "once" });
       expect(entries()).toEqual([]);
@@ -505,7 +547,7 @@ for (const platform of ["darwin", "linux"] as const) {
 
       // session.wait() completes on a terminal path that emits no idle event.
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
 
       await runtime.emit("permission.replied", { sessionID: "ses_wait", reply: "once" });
       expect(entries()).toEqual([]);
@@ -533,7 +575,7 @@ for (const platform of ["darwin", "linux"] as const) {
       expect(inhibitorPids()).toHaveLength(1);
 
       runtime.waits[0].deferred.resolve();
-      await flushWaits();
+      await settle();
       expect(inhibitorPids()).toEqual([]);
     });
   });
@@ -549,6 +591,7 @@ test("V2 stays inactive on unsupported platforms", async () => {
 for (const platform of ["darwin", "linux"] as const) {
   for (const scenario of ["server crash", "shared servers", "entries released"] as const) {
     test(`${platform} watchdog exits after ${scenario}`, async () => {
+      jest.useRealTimers();
       Object.defineProperty(process, "platform", { value: platform });
       const runtime = await setupV2();
       runtime.dispatch("ses_watchdog");
@@ -636,10 +679,18 @@ test("V1 retains session-only lifecycle behavior", async () => {
   await emit("shell.created", { info: { id: "sh_ignored" } });
   expect(entries()).toEqual(["ses_v1"]);
   await emit("session.idle", { sessionID: "ses_v1" });
+  jest.advanceTimersByTime(59_999);
+  await emit("session.status", { sessionID: "ses_v1", status: { type: "busy" } });
+  await settle();
+  expect(entries()).toEqual(["ses_v1"]);
+  expect(spawn).toHaveBeenCalledTimes(1);
+  await emit("session.idle", { sessionID: "ses_v1" });
+  await settle();
   expect(entries()).toEqual([]);
   expect(inhibitorPids()).toEqual([]);
   await emit("session.status", { sessionID: "ses_v1_error", status: { type: "busy" } });
   await emit("session.error", { sessionID: "ses_v1_error" });
+  await settle();
   expect(entries()).toEqual([]);
   expect(inhibitorPids()).toEqual([]);
 });
@@ -665,6 +716,7 @@ test("V1 releases the lock while waiting for user input and re-acquires on reply
   expect(inhibitorPids()).toHaveLength(1);
 
   await emit("session.idle", { sessionID: "ses_v1_input" });
+  await settle();
   expect(inhibitorPids()).toEqual([]);
 });
 
@@ -692,6 +744,7 @@ test("V1 handles the question form via form.created / form.cancelled", async () 
   expect(inhibitorPids()).toHaveLength(1);
 
   await emit("session.idle", { sessionID: "ses_v1_form" });
+  await settle();
   expect(inhibitorPids()).toEqual([]);
 });
 
@@ -716,6 +769,7 @@ test("V1 handles the question tool via question.asked / question.rejected", asyn
   expect(inhibitorPids()).toHaveLength(1);
 
   await emit("session.idle", { sessionID: "ses_v1_question" });
+  await settle();
   expect(inhibitorPids()).toEqual([]);
 });
 
@@ -747,5 +801,6 @@ test("V1 keeps a session suspended while it has overlapping pending prompts", as
   expect(inhibitorPids()).toHaveLength(1);
 
   await emit("session.idle", { sessionID: "ses_v1_multi" });
+  await settle();
   expect(inhibitorPids()).toEqual([]);
 });
