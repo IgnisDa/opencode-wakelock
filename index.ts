@@ -304,6 +304,36 @@ function release(sessionID: string, platform: SupportedPlatform) {
   if (remaining.length === 0) stopLock(platform);
 }
 
+// A finished subagent or background shell wakes its parent session up to a second
+// later. Once the display is off, macOS starts sleeping within that gap, and a new
+// inhibitor cannot stop a sleep already in progress. Keep finished entries around
+// long enough for the next session to take over.
+const RELEASE_GRACE_MS = 60_000;
+
+function createGracePeriod(onExpire: (key: string) => void) {
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const cancel = (key: string) => {
+    clearTimeout(timers.get(key));
+    timers.delete(key);
+  };
+  return {
+    start(key: string) {
+      if (timers.has(key)) return;
+      const timer = setTimeout(() => {
+        timers.delete(key);
+        onExpire(key);
+      }, RELEASE_GRACE_MS);
+      // The watchdog drops entries of exited servers, so never delay an exit.
+      timer.unref();
+      timers.set(key, timer);
+    },
+    cancel,
+    cancelAll() {
+      for (const key of [...timers.keys()]) cancel(key);
+    },
+  };
+}
+
 function startupCleanup(platform: SupportedPlatform) {
   ensureDirs();
   const active = getActiveSessions();
@@ -333,6 +363,7 @@ const wakelockPlugin: Plugin = async ({ client }) => {
 
   await log("info", "Startup cleanup complete", { platform });
 
+  const gracePeriod = createGracePeriod((sessionID) => release(sessionID, platform));
   // Sessions this instance considers active.
   const activeSessions = new Set<string>();
   // Per-session set of the request ids of prompts still awaiting the user. A
@@ -373,6 +404,7 @@ const wakelockPlugin: Plugin = async ({ client }) => {
         return;
       }
       pendingPrompts.set(id, new Set([requestID ?? "undefined"]));
+      gracePeriod.cancel(id);
       release(id, platform);
     };
     if (sessionID) {
@@ -413,6 +445,7 @@ const wakelockPlugin: Plugin = async ({ client }) => {
         const { sessionID } = (event as any).properties;
         activeSessions.add(sessionID);
         clearPendingFor(sessionID);
+        gracePeriod.cancel(sessionID);
         if (acquire(sessionID, platform, log)) {
           await log("info", "Acquired wakelock (session busy)", { sessionID });
         }
@@ -422,8 +455,8 @@ const wakelockPlugin: Plugin = async ({ client }) => {
         const { sessionID } = (event as any).properties;
         clearPendingFor(sessionID);
         activeSessions.delete(sessionID);
-        release(sessionID, platform);
-        await log("info", "Released wakelock (session idle)", { sessionID });
+        gracePeriod.start(sessionID);
+        await log("info", "Releasing wakelock after grace period (session idle)", { sessionID });
       }
 
       if (event.type === "session.error") {
@@ -431,8 +464,8 @@ const wakelockPlugin: Plugin = async ({ client }) => {
         if (sessionID) {
           clearPendingFor(sessionID);
           activeSessions.delete(sessionID);
-          release(sessionID, platform);
-          await log("info", "Released wakelock (session error)", { sessionID });
+          gracePeriod.start(sessionID);
+          await log("info", "Releasing wakelock after grace period (session error)", { sessionID });
         }
       }
 
@@ -489,6 +522,7 @@ const wakelockPluginV2: PluginV2 = {
     const acquireOwned = (key: string) => {
       if (stopped) return;
       if (!key.startsWith("shell-")) activeSessions.add(key);
+      gracePeriod.cancel(key);
       if (!ownedLocks.has(key)) {
         ownedLocks.add(key);
         v2LockOwners.set(key, (v2LockOwners.get(key) ?? 0) + 1);
@@ -497,6 +531,7 @@ const wakelockPluginV2: PluginV2 = {
     };
 
     const releaseOwned = (key: string) => {
+      gracePeriod.cancel(key);
       if (!ownedLocks.delete(key)) return;
       const remaining = (v2LockOwners.get(key) ?? 1) - 1;
       if (remaining > 0) {
@@ -505,6 +540,11 @@ const wakelockPluginV2: PluginV2 = {
       }
       v2LockOwners.delete(key);
       release(key, platform);
+    };
+
+    const gracePeriod = createGracePeriod(releaseOwned);
+    const releaseAfterGrace = (key: string) => {
+      if (ownedLocks.has(key)) gracePeriod.start(key);
     };
 
     // OpenCode is blocked waiting for the user to answer (a permission prompt, the
@@ -564,7 +604,7 @@ const wakelockPluginV2: PluginV2 = {
           // late input reply could re-acquire a lock with no wait to release it.
           activeSessions.delete(sessionID);
           clearPendingFor(sessionID);
-          releaseOwned(sessionID);
+          releaseAfterGrace(sessionID);
         });
     };
 
@@ -590,7 +630,7 @@ const wakelockPluginV2: PluginV2 = {
               break;
             case "shell.exited":
             case "shell.deleted":
-              releaseOwned(`shell-${event.data.id}`);
+              releaseAfterGrace(`shell-${event.data.id}`);
               break;
             case "session.status":
               if (event.data.status.type === "busy") {
@@ -604,7 +644,7 @@ const wakelockPluginV2: PluginV2 = {
               waitingSessions.delete(event.data.sessionID);
               clearPendingFor(event.data.sessionID);
               activeSessions.delete(event.data.sessionID);
-              releaseOwned(event.data.sessionID);
+              releaseAfterGrace(event.data.sessionID);
               break;
             // OpenCode is blocked waiting for the user to answer (a permission
             // prompt or a form). Release the session's lock entry so the system
@@ -657,6 +697,7 @@ const wakelockPluginV2: PluginV2 = {
     return async () => {
       if (stopped) return;
       stopped = true;
+      gracePeriod.cancelAll();
       waitingSessions.clear();
       pendingPrompts.clear();
       activeSessions.clear();
